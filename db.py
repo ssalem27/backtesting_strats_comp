@@ -153,6 +153,43 @@ class EquityCurve(Base):
     run = relationship("BacktestRun", back_populates="equity_curve")
 
 
+class PreparedPair(Base):
+    """Metadata and cointegration stats for a prepared pair."""
+    __tablename__ = "prepared_pairs"
+
+    id                  = Column(Integer, primary_key=True, autoincrement=True)
+    ticker_a            = Column(String(16), nullable=False)
+    ticker_b            = Column(String(16), nullable=False)
+    start_date          = Column(String(10), nullable=False)
+    end_date            = Column(String(10), nullable=False)
+    created_at          = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    coint_pvalue        = Column(Float)
+    is_cointegrated     = Column(Integer)        # SQLite has no bool; stored as 0/1
+    adf_spread_pvalue   = Column(Float)
+    hedge_ratio_initial = Column(Float)
+
+    timeseries = relationship("PairTimeSeries", back_populates="pair",
+                              cascade="all, delete-orphan")
+
+
+class PairTimeSeries(Base):
+    """Daily price / spread / z-score rows for a prepared pair."""
+    __tablename__ = "pair_timeseries"
+
+    id          = Column(Integer, primary_key=True, autoincrement=True)
+    pair_id     = Column(Integer, ForeignKey("prepared_pairs.id"), nullable=False)
+    date        = Column(String(10), nullable=False)
+    price_a     = Column(Float)
+    price_b     = Column(Float)
+    hedge_ratio = Column(Float)
+    spread      = Column(Float)
+    spread_mean = Column(Float)
+    spread_std  = Column(Float)
+    zscore      = Column(Float)
+
+    pair = relationship("PreparedPair", back_populates="timeseries")
+
+
 class PerformanceMetric(Base):
     """Aggregate statistics for a completed backtest run."""
     __tablename__ = "performance_metrics"
@@ -356,6 +393,130 @@ class DB:
         query += " ORDER BY r.id"
         with self.engine.connect() as conn:
             return pd.read_sql(text(query), conn, params=params)
+
+    # ------------------------------------------------------------------
+    # Prepared pair data
+    # ------------------------------------------------------------------
+
+    def save_pair_data(
+        self,
+        ticker_a: str,
+        ticker_b: str,
+        start_date: str,
+        end_date: str,
+        df: pd.DataFrame,
+        coint_stats: dict[str, Any],
+    ) -> int:
+        """Persist a prepared pair DataFrame and its cointegration stats.
+
+        Parameters
+        ----------
+        ticker_a, ticker_b : str
+            Ticker symbols, in the same order as the DataFrame columns.
+        start_date, end_date : str
+            ISO date strings for the data window.
+        df : pd.DataFrame
+            Output of ``prepare_pair`` — index is Date, columns include
+            price_a (ticker_a), price_b (ticker_b), hedge_ratio, spread,
+            spread_mean, spread_std, zscore.
+        coint_stats : dict
+            Output of ``test_cointegration``.
+
+        Returns
+        -------
+        int
+            The ``prepared_pairs.id`` of the newly inserted record.
+        """
+        # Step 1 — insert the metadata row and commit to release the write lock
+        # before the bulk to_sql insert below (SQLite only allows one writer).
+        with self._session() as s:
+            pair = PreparedPair(
+                ticker_a=ticker_a,
+                ticker_b=ticker_b,
+                start_date=start_date,
+                end_date=end_date,
+                coint_pvalue=float(coint_stats.get("coint_pvalue") or float("nan")),
+                is_cointegrated=int(bool(coint_stats.get("is_cointegrated", False))),
+                adf_spread_pvalue=float(coint_stats.get("adf_spread_pvalue") or float("nan")),
+                hedge_ratio_initial=float(coint_stats.get("hedge_ratio_initial") or float("nan")),
+            )
+            s.add(pair)
+            s.commit()         # commit now so pair.id is populated and lock is freed
+            pair_id = pair.id
+
+        # Step 2 — bulk-insert the time-series rows via a fresh connection
+        ts = df.reset_index().copy()
+        date_col = ts.columns[0]              # "Date" or "date"
+        ts = ts.rename(columns={
+            date_col: "date",
+            ticker_a: "price_a",
+            ticker_b: "price_b",
+        })
+        ts["date"]    = ts["date"].astype(str).str[:10]
+        ts["pair_id"] = pair_id
+
+        keep = ["pair_id", "date", "price_a", "price_b",
+                "hedge_ratio", "spread", "spread_mean", "spread_std", "zscore"]
+        ts[[c for c in keep if c in ts.columns]].to_sql(
+            "pair_timeseries", self.engine,
+            if_exists="append", index=False,
+            method="multi", chunksize=500,
+        )
+        return pair_id
+
+    def get_pair_data(
+        self,
+        ticker_a: str,
+        ticker_b: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> tuple[pd.DataFrame, dict]:
+        """Retrieve the most recently saved prepared-pair data from the DB.
+
+        Returns
+        -------
+        df : pd.DataFrame
+            Time-series with DatetimeIndex, columns: ticker_a, ticker_b,
+            hedge_ratio, spread, spread_mean, spread_std, zscore.
+        coint_stats : dict
+            Cointegration metadata (same schema as ``test_cointegration`` output).
+        """
+        with self._session() as s:
+            q = (s.query(PreparedPair)
+                  .filter_by(ticker_a=ticker_a, ticker_b=ticker_b)
+                  .order_by(PreparedPair.id.desc()))
+            if start_date:
+                q = q.filter(PreparedPair.start_date == start_date)
+            if end_date:
+                q = q.filter(PreparedPair.end_date == end_date)
+            pair = q.first()
+            if pair is None:
+                raise ValueError(
+                    f"No prepared pair data found for {ticker_a}/{ticker_b}"
+                    + (f" [{start_date} → {end_date}]" if start_date or end_date else "")
+                )
+            pair_id = pair.id
+            coint_stats = {
+                "ticker_a":            pair.ticker_a,
+                "ticker_b":            pair.ticker_b,
+                "coint_pvalue":        pair.coint_pvalue,
+                "is_cointegrated":     bool(pair.is_cointegrated),
+                "adf_spread_pvalue":   pair.adf_spread_pvalue,
+                "hedge_ratio_initial": pair.hedge_ratio_initial,
+            }
+
+        with self.engine.connect() as conn:
+            df = pd.read_sql(
+                text("SELECT * FROM pair_timeseries WHERE pair_id = :pid ORDER BY date"),
+                conn, params={"pid": pair_id},
+            )
+
+        df = df.rename(columns={"price_a": ticker_a, "price_b": ticker_b})
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.set_index("date")
+        df.index.name = "Date"
+        df = df.drop(columns=["id", "pair_id"], errors="ignore")
+        return df, coint_stats
 
     # ------------------------------------------------------------------
     # Convenience
